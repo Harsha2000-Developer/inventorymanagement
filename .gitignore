@@ -21,4 +21,8 @@ target/
 .env
 .env.*
 
-.mvn/
+/.mvn/*
+!/.mvn/wrapper/
+/.mvn/wrapper/*
+!/.mvn/wrapper/maven-wrapper.properties
+/data/
