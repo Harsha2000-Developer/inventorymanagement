@@ -20,9 +20,14 @@ target/
 #ignore environment variable files
 .env
 .env.*
-
 /.mvn/*
 !/.mvn/wrapper/
 /.mvn/wrapper/*
 !/.mvn/wrapper/maven-wrapper.properties
+/data/
+
+### Environment and local data ###
+.env
+.env.*
+!.env.example
 /data/
