@@ -32,7 +32,11 @@ public class EventParser {
      * @param validator Bean Validation validator
      */
     public EventParser(JsonMapper json, Validator validator) {
-        this.json = json.rebuild().disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build();
+        // Ignore unknown fields (compatible schema evolution); read decimals exactly (money).
+        this.json = json.rebuild()
+                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+                .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+                .build();
         this.validator = validator;
     }
 
