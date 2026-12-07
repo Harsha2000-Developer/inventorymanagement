@@ -12,28 +12,104 @@ stock for orders during checkout. It never calls another service: it learns abou
 | Security | OAuth2 resource server, JWT bearer tokens |
 | Ports | 9003 API, 9103 management locally; 8080 and 8081 in containers |
 
-## Design
+## In plain words
+
+This service knows **how many of each product are in the warehouse**, and holds stock for orders
+while they are being paid for.
+
+- Admins set how many of a product are available.
+- When someone checks out, the order service sends a `ReserveStock` command. This service either
+  holds all the items or none of them, and answers with `StockReserved` or `StockRejected`.
+- After payment, the order service sends `CommitReservation` (the items are now sold). If the
+  payment fails it sends `ReleaseReservation` (the items go back on the shelf).
+- It keeps a small copy of each product (`ProductCopy`) from `products.v1`, so it knows which
+  products exist and are on sale without calling the product service.
+
+**A typical command, step by step** (`ReserveStock` from Kafka):
+
+1. `InventoryCommandListener` receives the message. `DuplicateEventFilter` skips it if it was
+   already handled, and `IncomingEventReader` turns the JSON into a Java object.
+2. `ReservationService.reserveStock` locks the stock rows, checks there is enough of every
+   item, and saves a `Reservation`.
+3. It asks `EventPublisher` to send the answer (`StockReserved` or `StockRejected`) on
+   `inventory.v1`. `OutboxToKafkaSender` delivers it.
+
+## How the code is organised
+
+The code is split into layers. Each layer has one job, and a request always passes through them
+in the same order:
 
 ```
- products.v1 ──────────▶ messaging ──▶ CatalogService ──▶ known_products
- inventory.commands.v1 ─▶ messaging ──▶ ReservationService ──▶ stock_items, reservations
+ HTTP request ──▶ controller ──▶ service ──▶ repository ──▶ database
+                     │             │
+                    dto          model          event/outgoing ──▶ Kafka (tells other services)
+                                   ▲
+ Kafka ─────────▶ event/incoming ──┘           (hears from other services)
+```
+
+| Folder (package) | What it holds | In this service |
+| --- | --- | --- |
+| `controller` | HTTP endpoints. Reads the request, calls a service, returns the response. | `ApiPaths`, `InventoryController` |
+| `dto` | Request and response objects (the JSON shapes of the API). | `PageResponse`, `ReservationResponse`, `StockRequest`, `StockResponse` |
+| `service` | Business rules. Decides what is allowed and what happens. | `ProductCopyService`, `ReservationService`, `StockService` |
+| `model` | Database tables as Java classes (JPA entities) and simple value types. | `OutboxMessage`, `ProcessedEvent`, `ProductCopy`, `Reservation`, `ReservationLine`, `StockItem` |
+| `repository` | Database access. Spring Data writes the SQL for us. | `OutboxRepository`, `ProcessedEventRepository`, `ProductCopyRepository`, `ReservationRepository`, `StockItemRepository` |
+| `event/incoming` | Kafka listeners that react to other services' events. | `BadEventException`, `DuplicateEventFilter`, `IncomingEvent`, `IncomingEventPayloads`, `IncomingEventReader`, `InventoryCommandListener`, `ProductEventsListener` |
+| `event/outgoing` | Events this service sends to Kafka, and the outbox that sends them. | `EventPublisher`, `InventoryEvents`, `OutboxToKafkaSender` |
+| `event` | Things shared by incoming and outgoing events (topic names, message wrapper). | `EventEnvelope`, `KafkaTopics` |
+| `exception` | Error types and the handler that turns them into JSON error responses. | `ApiExceptionHandler`, `BusinessException`, `ConflictException`, `NotFoundException` |
+| `security` | Login check (JWT tokens from Keycloak) and roles. | `KeycloakRoleConverter`, `SecurityConfig`, `SecurityErrorHandler` |
+| `config` | Settings and Spring setup. | `AppProperties`, `ClockConfig`, `KafkaConsumerConfig`, `KafkaTopicConfig`, `OpenApiConfig` |
+
+Shared rules for all layers, checked by `ArchitectureTest` on every build:
+
+- A controller never touches the database or Kafka directly. It always goes through a service.
+- Only services and event classes use repositories.
+- Models, services and repositories know nothing about HTTP.
+
+**Tools used in the code**
+
+- **DTOs** (Data Transfer Objects) in `dto` are the exact shape of JSON going in and out of the
+  API. They are kept separate from the database models in `model`, so the database can change
+  without breaking API clients, and clients can never set fields they should not (like `id`).
+- **Lombok** writes repetitive Java for us at compile time: `@Getter` creates getter methods,
+  `@RequiredArgsConstructor` creates the constructor that Spring uses to inject dependencies,
+  `@NoArgsConstructor` creates the empty constructor JPA needs, and `@Slf4j` creates the `log`
+  object. Your IDE needs the Lombok plugin (IntelliJ has it built in; for VS Code install
+  "Language Support for Java" which includes it).
+- **JPA / Hibernate (ORM)** maps each class in `model` marked `@Entity` to a database table, and
+  each interface in `repository` gets its queries generated by Spring Data from the method name,
+  for example `findByActiveTrue`. Table changes are written as SQL files in
+  `src/main/resources/db/migration` and applied by Flyway at startup.
+- **SLF4J logging**: every service class logs what it does with `log.info(...)` (normal business
+  events such as "Created product ..."), `log.warn(...)` (something unusual but handled) and
+  `log.debug(...)` (detail for troubleshooting). With the `local` profile the `com.ecommerce`
+  packages log at DEBUG level.
+
+## Words you will see
+
+| Word | Meaning |
+| --- | --- |
+| Event | A short message saying "this happened", such as `ProductUpdated`. Sent through Kafka so other services can react. |
+| Command | A message asking another service to do something, such as `ReserveStock`. The answer comes back as an event. |
+| Kafka topic | A named channel for messages, such as `products.v1`. Services publish to it and listen to it. |
+| Outbox | A table (`outbox_messages`) where an event is saved in the same database transaction as the change it describes. `OutboxToKafkaSender` then sends it to Kafka every half second. This way an event is never lost and never sent for a change that was rolled back. |
+| Duplicate filter | Kafka can deliver the same message twice. `DuplicateEventFilter` remembers handled event IDs in `processed_events` and skips repeats. |
+| Copy (`ProductCopy`, `UserCopy`, `CartCopy`) | This service's own small copy of another service's data, kept up to date from that service's events, so it never has to call the other service. |
+| Dead-letter topic (`.dlt`) | Where a message goes when it can never be processed (for example broken JSON), so it does not block the messages behind it. |
+| Revision / version | A counter that goes up on every change. Used to ignore old messages that arrive late, and to stop two people overwriting each other's changes. |
+
+## Design details (for developers)
+
+```
+ products.v1 ──────────▶ event/incoming ──▶ ProductCopyService ──▶ known_products
+ inventory.commands.v1 ─▶ event/incoming ──▶ ReservationService ──▶ stock_items, reservations
                              │                 │
                          processed_events      └──▶ outbox ──▶ inventory.v1 (replies)
- HTTPS + JWT ──────────▶ api ──▶ StockService
+ HTTPS + JWT ──────────▶ controller ──▶ StockService
 ```
 
-| Package | Responsibility |
-| --- | --- |
-| `api` | REST controller, request and response records |
-| `domain` | Stock, reservation and product-copy entities and their rules |
-| `persistence` | Spring Data repositories with row locks |
-| `messaging` | Kafka listeners, envelope parsing and validation, idempotent inbox |
-| `events` | Reply payloads, topic names, outbox writer and relay |
-| `security` | Filter chain, Keycloak role mapping, problem JSON for 401 and 403 |
-| `error` | Global exception handler: every error is `application/problem+json` |
-| `config` | Validated settings, consumer error handling, topic creation, OpenAPI |
 
-ArchUnit tests enforce the boundaries, including that the domain never imports Kafka types.
 
 **Reservations are all or nothing.** A `ReserveStock` command either holds every item or none.
 Stock rows are locked in product ID order, so concurrent orders cannot oversell or deadlock.

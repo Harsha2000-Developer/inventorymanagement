@@ -1,6 +1,6 @@
 package com.ecommerce.inventorymanagement.config;
 
-import com.ecommerce.inventorymanagement.events.Topics;
+import com.ecommerce.inventorymanagement.event.KafkaTopics;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBooleanProperty;
@@ -33,11 +33,11 @@ public class KafkaTopicConfig {
         int partitions = properties.kafka().partitions();
         short replicas = properties.kafka().replicationFactor();
         return new KafkaAdmin.NewTopics(
-                topic(Topics.INVENTORY, partitions, replicas),
-                topic(Topics.PRODUCTS, partitions, replicas),
-                topic(Topics.INVENTORY_COMMANDS, partitions, replicas),
-                topic(Topics.deadLetter(Topics.PRODUCTS, service), 1, replicas),
-                topic(Topics.deadLetter(Topics.INVENTORY_COMMANDS, service), 1, replicas));
+                topic(KafkaTopics.INVENTORY, partitions, replicas),
+                topic(KafkaTopics.PRODUCTS, partitions, replicas),
+                topic(KafkaTopics.INVENTORY_COMMANDS, partitions, replicas),
+                topic(KafkaTopics.deadLetter(KafkaTopics.PRODUCTS, service), 1, replicas),
+                topic(KafkaTopics.deadLetter(KafkaTopics.INVENTORY_COMMANDS, service), 1, replicas));
     }
 
     private static NewTopic topic(String name, int partitions, short replicas) {

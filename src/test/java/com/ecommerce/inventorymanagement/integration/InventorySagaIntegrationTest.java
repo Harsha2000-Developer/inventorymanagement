@@ -8,9 +8,9 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import com.ecommerce.inventorymanagement.events.InventoryEvents;
-import com.ecommerce.inventorymanagement.events.Topics;
-import com.ecommerce.inventorymanagement.persistence.KnownProductRepository;
+import com.ecommerce.inventorymanagement.event.KafkaTopics;
+import com.ecommerce.inventorymanagement.event.outgoing.InventoryEvents;
+import com.ecommerce.inventorymanagement.repository.ProductCopyRepository;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -60,7 +60,7 @@ class InventorySagaIntegrationTest {
     @Autowired
     private KafkaAdmin kafkaAdmin;
     @Autowired
-    private KnownProductRepository products;
+    private ProductCopyRepository productCopyRepository;
     @Autowired
     private JsonMapper json;
     @MockitoBean
@@ -77,8 +77,8 @@ class InventorySagaIntegrationTest {
                 ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, kafkaAdmin.getConfigurationProperties().get("bootstrap.servers"),
                 ConsumerConfig.GROUP_ID_CONFIG, "test-" + UUID.randomUUID(),
                 ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest"), new StringDeserializer(), new StringDeserializer());
-        consumer.subscribe(List.of(Topics.INVENTORY,
-                Topics.deadLetter(Topics.INVENTORY_COMMANDS, "inventorymanagement")));
+        consumer.subscribe(List.of(KafkaTopics.INVENTORY,
+                KafkaTopics.deadLetter(KafkaTopics.INVENTORY_COMMANDS, "inventorymanagement")));
         poller = Thread.ofVirtual().start(() -> {
             while (polling) {
                 consumer.poll(Duration.ofMillis(200)).forEach(received::add);
@@ -96,9 +96,9 @@ class InventorySagaIntegrationTest {
     @Test
     void reservesCommitsAndRejectsThroughKafka() throws Exception {
         UUID lamp = UUID.randomUUID();
-        publish(Topics.PRODUCTS, lamp, "com.ecommerce.products.ProductCreated",
+        publish(KafkaTopics.PRODUCTS, lamp, "com.ecommerce.products.ProductCreated",
                 "{\"productId\":\"%s\",\"name\":\"Lamp\",\"price\":9.99,\"active\":true,\"revision\":0}".formatted(lamp));
-        await().atMost(Duration.ofSeconds(20)).until(() -> products.existsById(lamp));
+        await().atMost(Duration.ofSeconds(20)).until(() -> productCopyRepository.existsById(lamp));
 
         mvc.perform(put("/api/v1/inventory/" + lamp).with(admin()).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"available\":3}"))
@@ -106,21 +106,21 @@ class InventorySagaIntegrationTest {
 
         UUID first = UUID.randomUUID();
         String reserve = "{\"orderId\":\"%s\",\"items\":[{\"productId\":\"%s\",\"quantity\":2}]}";
-        UUID commandId = publish(Topics.INVENTORY_COMMANDS, first, "com.ecommerce.inventory.ReserveStock",
+        UUID commandId = publish(KafkaTopics.INVENTORY_COMMANDS, first, "com.ecommerce.inventory.ReserveStock",
                 reserve.formatted(first, lamp));
         assertThat(reply(first, InventoryEvents.STOCK_RESERVED)).isNotNull();
 
         // The same command delivered again is skipped: stock stays at 1.
-        publishWithId(commandId, Topics.INVENTORY_COMMANDS, first, "com.ecommerce.inventory.ReserveStock",
+        publishWithId(commandId, KafkaTopics.INVENTORY_COMMANDS, first, "com.ecommerce.inventory.ReserveStock",
                 reserve.formatted(first, lamp));
 
         UUID second = UUID.randomUUID();
-        publish(Topics.INVENTORY_COMMANDS, second, "com.ecommerce.inventory.ReserveStock",
+        publish(KafkaTopics.INVENTORY_COMMANDS, second, "com.ecommerce.inventory.ReserveStock",
                 reserve.formatted(second, lamp));
         JsonNode rejected = reply(second, InventoryEvents.STOCK_REJECTED);
         assertThat(rejected.get("data").get("reason").asString()).isEqualTo("OUT_OF_STOCK");
 
-        publish(Topics.INVENTORY_COMMANDS, first, "com.ecommerce.inventory.CommitReservation",
+        publish(KafkaTopics.INVENTORY_COMMANDS, first, "com.ecommerce.inventory.CommitReservation",
                 "{\"orderId\":\"%s\"}".formatted(first));
         assertThat(reply(first, InventoryEvents.RESERVATION_COMMITTED)).isNotNull();
 
@@ -130,13 +130,13 @@ class InventorySagaIntegrationTest {
         mvc.perform(get("/api/v1/inventory/reservations/" + first).with(admin()))
                 .andExpect(jsonPath("$.status").value("COMMITTED"));
         assertThat(received.stream().filter(record -> record.key().equals(first.toString())
-                && record.topic().equals(Topics.INVENTORY)).count()).isEqualTo(2);
+                && record.topic().equals(KafkaTopics.INVENTORY)).count()).isEqualTo(2);
     }
 
     @Test
     void poisonMessagesGoToTheDeadLetterTopic() {
         UUID order = UUID.randomUUID();
-        kafka.send(Topics.INVENTORY_COMMANDS, order.toString(), "this is not json");
+        kafka.send(KafkaTopics.INVENTORY_COMMANDS, order.toString(), "this is not json");
 
         await().atMost(Duration.ofSeconds(30)).until(() -> received.stream().anyMatch(record ->
                 record.topic().endsWith(".dlt") && order.toString().equals(record.key())));
@@ -156,7 +156,7 @@ class InventorySagaIntegrationTest {
 
     private JsonNode reply(UUID order, String type) {
         return await().atMost(Duration.ofSeconds(30)).until(() -> received.stream()
-                .filter(record -> record.topic().equals(Topics.INVENTORY) && order.toString().equals(record.key()))
+                .filter(record -> record.topic().equals(KafkaTopics.INVENTORY) && order.toString().equals(record.key()))
                 .map(record -> json.readTree(record.value()))
                 .filter(event -> type.equals(event.get("type").asString()))
                 .findFirst().orElse(null), java.util.Objects::nonNull);
