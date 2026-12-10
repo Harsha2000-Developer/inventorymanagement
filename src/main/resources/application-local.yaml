@@ -1,0 +1,22 @@
+# Local development against the Docker Compose stack in ecommerce-platform
+# (Postgres on 5432, Kafka on 9092, Keycloak on 8180).
+spring:
+  datasource:
+    url: "${DATABASE_URL:jdbc:postgresql://localhost:5432/inventory}"
+    username: "${DATABASE_USERNAME:inventory}"
+    password: "${DATABASE_PASSWORD:inventory}"
+
+management:
+  tracing:
+    sampling:
+      probability: 1.0
+
+logging:
+  level:
+    com.ecommerce: DEBUG
+
+app:
+  kafka:
+    create-topics: true
+    partitions: 1
+    replication-factor: 1
